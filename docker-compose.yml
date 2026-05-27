@@ -1,0 +1,142 @@
+version: "3.9"
+
+services:
+
+  # ── FastAPI ────────────────────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: office_fastapi
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - office_net
+    volumes:
+      - ./:/app
+
+  # ── Celery Worker ──────────────────────────────────────────────────────────
+  celery_worker:
+    build: .
+    container_name: office_celery_worker
+    restart: unless-stopped
+    command: celery -A app.tasks worker --loglevel=info --concurrency=4
+    env_file: .env
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - office_net
+    volumes:
+      - ./:/app
+
+  # ── Celery Beat ────────────────────────────────────────────────────────────
+  celery_beat:
+    build: .
+    container_name: office_celery_beat
+    restart: unless-stopped
+    command: celery -A app.tasks beat --loglevel=info
+    env_file: .env
+    depends_on:
+      - redis
+    networks:
+      - office_net
+    volumes:
+      - ./:/app
+      - celery_beat_data:/app/celerybeat-schedule
+
+  # ── Flower ─────────────────────────────────────────────────────────────────
+  flower:
+    build: .
+    container_name: office_flower
+    restart: unless-stopped
+    command: celery -A app.tasks flower --port=5555
+    env_file: .env
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+    networks:
+      - office_net
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: office_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER:     office_user
+      POSTGRES_PASSWORD: office_pass
+      POSTGRES_DB:       office_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - office_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U office_user -d office_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: office_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - office_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Nginx ──────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: office_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      - api
+    networks:
+      - office_net
+
+  # ── OpenTelemetry Collector ────────────────────────────────────────────────
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: office_otel
+    restart: unless-stopped
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./otel-config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8889:8889"
+    networks:
+      - office_net
+
+volumes:
+  postgres_data:
+  redis_data:
+  celery_beat_data:
+  nginx_logs:
+
+networks:
+  office_net:
+    driver: bridge
